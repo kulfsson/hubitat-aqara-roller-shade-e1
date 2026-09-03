@@ -1,0 +1,12 @@
+{
+  "author": "kulfsson",
+  "gitHubUrl": "https://github.com/kulfsson",
+  "packages": [
+    {
+      "name": "Aqara Roller Shade Driver E1",
+      "category": "Integrations",
+      "location": "https://raw.githubusercontent.com/kulfsson/hubitat-aqara-roller-shade-e1/main/packageManifest.json",
+      "description": "Hubitat driver for the Aqara Roller Shade Driver E1 (lumi.curtain.acn002), with percentage control, battery reporting and physical-button position synchronization."
+    }
+  ]
+}

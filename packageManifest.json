@@ -1,0 +1,18 @@
+{
+  "packageName": "Aqara Roller Shade Driver E1",
+  "minimumHEVersion": "2.2.9",
+  "author": "kulfsson",
+  "version": "0.3.0",
+  "dateReleased": "2026-09-03",
+  "licenseFile": "https://raw.githubusercontent.com/kulfsson/hubitat-aqara-roller-shade-e1/main/LICENSE",
+  "releaseNotes": "Initial public release of the dedicated Aqara Roller Shade Driver E1 driver.",
+  "drivers": [
+    {
+      "id": "695a60b4-47b8-4ecc-9625-2b9e5fc20164",
+      "name": "Aqara Roller Shade Driver E1",
+      "namespace": "kulfsson",
+      "location": "https://raw.githubusercontent.com/kulfsson/hubitat-aqara-roller-shade-e1/main/drivers/aqara-roller-shade-e1.groovy",
+      "required": true
+    }
+  ]
+}
