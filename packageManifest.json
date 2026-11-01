@@ -2,10 +2,10 @@
   "packageName": "Aqara Roller Shade Driver E1",
   "minimumHEVersion": "2.2.9",
   "author": "kulfsson",
-  "version": "0.3.0",
-  "dateReleased": "2026-09-03",
+  "version": "0.3.2",
+  "dateReleased": "2026-11-01",
   "licenseFile": "https://raw.githubusercontent.com/kulfsson/hubitat-aqara-roller-shade-e1/main/LICENSE",
-  "releaseNotes": "Initial public release of the dedicated Aqara Roller Shade Driver E1 driver.",
+  "releaseNotes": "Adds SwitchLevel/setLevel for Dimmer Button Controller 3, with level synchronized to reported shade position. Preserves WindowShade controls. Includes v0.3.1 position normalization and activity-sync fixes. Duration is ignored; continuous dimming is not supported. See README and CHANGELOG.",
   "drivers": [
     {
       "id": "695a60b4-47b8-4ecc-9625-2b9e5fc20164",
