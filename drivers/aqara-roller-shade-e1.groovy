@@ -2,7 +2,7 @@
  * Aqara Roller Shade Driver E1 for Hubitat
  *
  * Model: lumi.curtain.acn002 (ZNJLBL01LM)
- * Version: 0.3.0
+ * Version: 0.3.2
  *
  * Copyright 2026 kulfsson (https://github.com/kulfsson/hubitat-aqara-roller-shade-e1)
  *
@@ -25,6 +25,22 @@
  * GNU General Public License for more details.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * v0.3.2 (2026-11-01):
+ *   - Add SwitchLevel for dimmer-app selection, including Dimmer Button Controller 3.
+ *   - Delegate setLevel(level, duration) to existing setPosition control.
+ *     Duration is accepted for compatibility; motor travel time is unchanged.
+ *   - Keep level synchronized with the normalized reported position.
+ *   - Preserve existing WindowShade, Switch, calibration and position mapping.
+ *   - Continuous dimming (startLevelChange/stopLevelChange) is not implemented.
+ *
+ * v0.3.1:
+ *   - Normalize the E1's normal +/-1% endpoint rounding back to the requested
+ *     Hubitat target (e.g. target 60, device reports 61 -> Hubitat shows 60).
+ *   - Keep the last commanded target for later refreshes so a subsequent
+ *     device-activity read does not reintroduce the +/-1% display offset.
+ *   - Improve passive local-button synchronization by using the age of the
+ *     last real position read and reducing the activity-sync throttle to 30 s.
  *
  * E1 protocol notes used by this driver:
  *   - Position: Analog Output 0x000D / Present Value 0x0055 (float)
@@ -53,6 +69,7 @@ metadata {
         capability "Sensor"
         capability "WindowShade"
         capability "Switch"
+        capability "SwitchLevel"
         capability "Battery"
         capability "Refresh"
         capability "Configuration"
@@ -205,6 +222,7 @@ void stop() {
 
     state.targetPosition = null
     state.commandDirection = null
+    state.lastCommandedTarget = null
     state.pendingTargetPosition = null
     state.awaitingPreCommandSync = false
     unschedule("preCommandSyncFallback")
@@ -236,6 +254,11 @@ void off() {
     close()
 }
 
+
+// Duration is accepted for dimmer-app compatibility; E1 travel time is unchanged.
+void setLevel(level, duration = null) {
+    setPosition(level)
+}
 
 void setPosition(position) {
     if (position == null) {
@@ -311,6 +334,7 @@ private void executePositionCommand(Integer requestedTarget) {
     String currentShadeState = device.currentValue("windowShade")?.toString()
 
     state.targetPosition = target
+    state.lastCommandedTarget = target
 
     /*
      * Never suppress a target command just because Hubitat's cached position
@@ -604,11 +628,23 @@ def parse(String description) {
             Long nowMs = now()
             Long lastSync = state.lastHeartbeatPositionSync instanceof Number ?
                 (state.lastHeartbeatPositionSync as Long) : 0L
+            Long lastPositionEvent = state.lastPositionEventAt instanceof Number ?
+                (state.lastPositionEventAt as Long) : 0L
 
-            if ((nowMs - lastSync) >= 50000L) {
+            Long freshestPositionActivity = Math.max(lastSync, lastPositionEvent)
+
+            /*
+             * Natural E1 ZDO activity has been observed roughly every
+             * 50-75 seconds. A 30-second guard prevents bursts while allowing
+             * every normal heartbeat to repair stale state after local-button
+             * operation.
+             */
+            if ((nowMs - freshestPositionActivity) >= 30000L) {
                 state.lastHeartbeatPositionSync = nowMs
                 debugLog("Device-activity position sync")
                 refreshPosition()
+            } else {
+                debugLog("Device-activity position sync skipped; position was refreshed recently")
             }
         }
         return
@@ -814,35 +850,80 @@ private void parseE1ManufacturerAttribute(String attr, Map msg) {
 /* -------------------------------------------------------------------------- */
 
 void positionEvent(Integer position) {
-    position = clamp(position, 0, 100)
+    Integer rawPosition = clamp(position, 0, 100)
 
     Integer previous = safeInteger(device.currentValue("position"))
     Integer target = safeInteger(state.targetPosition)
+    Integer lastCommandedTarget = safeInteger(state.lastCommandedTarget)
 
-    sendEvent(name: "position", value: position, unit: "%")
+    /*
+     * The E1 can settle one percentage point either side of the requested
+     * value. Example from real hardware: Hubitat target 60%, E1 reports 61%.
+     *
+     * Treat +/-1% as the commanded endpoint. Keep the remembered target after
+     * the move finishes so later heartbeat/refresh reads do not change 60 back
+     * to 61. As soon as the device genuinely moves more than 1% away (for
+     * example by a physical-button operation), stop applying the normalization.
+     */
+    Integer reportedPosition = rawPosition
+
+    if (target != null && Math.abs(rawPosition - target) <= 1) {
+        reportedPosition = target
+
+        if (rawPosition != target) {
+            debugLog(
+                "Position ${rawPosition}% is within 1% of target ${target}%; " +
+                "reporting ${target}% to Hubitat"
+            )
+        }
+    } else if (target == null &&
+               lastCommandedTarget != null &&
+               Math.abs(rawPosition - lastCommandedTarget) <= 1) {
+
+        reportedPosition = lastCommandedTarget
+
+        if (rawPosition != lastCommandedTarget) {
+            debugLog(
+                "Position ${rawPosition}% is within 1% of last commanded " +
+                "target ${lastCommandedTarget}%; reporting " +
+                "${lastCommandedTarget}% to Hubitat"
+            )
+        }
+    } else if (target == null &&
+               lastCommandedTarget != null &&
+               Math.abs(rawPosition - lastCommandedTarget) > 1) {
+
+        // A real/manual move has occurred; the device value is authoritative.
+        state.lastCommandedTarget = null
+    }
+
+    state.lastPositionEventAt = now()
+
+    sendEvent(name: "position", value: reportedPosition, unit: "%")
+    sendEvent(name: "level", value: reportedPosition, unit: "%")
 
     /*
      * Preserve a useful moving state while a Hubitat command is in progress.
      */
     if (target != null) {
-        if (Math.abs(position - target) <= 1) {
+        if (Math.abs(rawPosition - target) <= 1) {
             state.targetPosition = null
             state.commandDirection = null
             sendEvent(name: "running", value: "false")
-            setSettledShadeState(position)
+            setSettledShadeState(reportedPosition)
         } else if (state.commandDirection in ["opening", "closing"]) {
             sendEvent(name: "running", value: "true")
             sendEvent(name: "windowShade", value: state.commandDirection)
         }
-    } else if (previous != null && position != previous) {
+    } else if (previous != null && reportedPosition != previous) {
         /*
-         * Local button press: infer direction from position change.
+         * Local button press: infer direction from a genuine position change.
          */
-        String movement = position > previous ? "opening" : "closing"
+        String movement = reportedPosition > previous ? "opening" : "closing"
         sendEvent(name: "running", value: "true")
         sendEvent(name: "windowShade", value: movement)
     } else {
-        setSettledShadeState(position)
+        setSettledShadeState(reportedPosition)
     }
 
     /*
@@ -853,7 +934,7 @@ void positionEvent(Integer position) {
     /*
      * Switch follows whether the blind is completely closed.
      */
-    sendEvent(name: "switch", value: position <= 0 ? "off" : "on")
+    sendEvent(name: "switch", value: reportedPosition <= 0 ? "off" : "on")
 }
 
 void settleShadeState() {
