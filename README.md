@@ -24,6 +24,7 @@ on real hardware.
 | Stop | ✅ |
 | Set Position 0–100% | ✅ |
 | Position readback | ✅ |
+| Dimmer apps: SwitchLevel / setLevel | ✅ |
 | Physical-button position synchronization | ✅ |
 | Immediate direction reversal | ✅ |
 | Battery percentage | ✅ |
@@ -33,6 +34,27 @@ on real hardware.
 | Calibration status | ✅ |
 | Optional periodic position polling | ✅ |
 | Debug logging with automatic shutoff | ✅ |
+
+## Dimmer Button Controller 3
+
+Version 0.3.2 exposes the same shade as a dimmer through SwitchLevel while retaining
+WindowShade behavior. Level 0 is closed; 100 is open. On opens fully; Off closes fully.
+
+After updating, press Refresh on the device page to populate Level, then reopen
+the app configuration and select the shade in its lights/dimmers selector.
+For percentage presets, specify only Level; leave color temperature, hue and
+saturation blank. Leave "until released" and duplicate-command options disabled.
+
+- Transition duration is accepted for compatibility but does not change motor travel time.
+- Continuous dimming (startLevelChange/stopLevelChange) is not implemented.
+- Step brightening skips fully closed/off shades; use On or a fixed percentage preset.
+- Step dimming bottoms out at 1%; use Off or a 0% preset for full closing.
+- Rapid step presses can use stale Level values while the motor is moving.
+- Level mirrors Position, including its +/-1% target normalization and reporting delays.
+
+Tested with an original Philips Hue RWL021 through Dimmer Button Controller 3:
+20% and 30% presets, closing, and matching Level/Position after physical movement
+and Refresh. This test did not verify automatic synchronization after manual movement.
 
 ## Physical-button synchronization
 

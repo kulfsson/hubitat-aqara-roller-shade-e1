@@ -4,6 +4,32 @@ All notable public changes to this project will be documented here.
 
 The project uses semantic versioning for public releases.
 
+## [0.3.2] - 2026-11-01
+
+### Added
+
+- SwitchLevel capability for dimmer applications, including Dimmer Button Controller 3.
+- setLevel(level, duration) delegates to existing position control; duration is accepted but ignored.
+- Level mirrors the normalized reported position, including physical movement once read back.
+- Existing WindowShade, Switch, calibration and direction behavior is preserved.
+
+### Validation and limitations
+
+- Tested on the original Philips Hue RWL021 remote through Dimmer Button Controller 3: 20% and 30% presets and closing.
+- Confirmed Level and Position both read 44% after physical movement and Refresh.
+- Continuous dimming is not implemented. Automatic synchronization after physical movement was not verified in this test.
+- Dimmer Button Controller step dimming skips closed/off devices and bottoms out at 1%; use On/a preset to open and Off/0% to close.
+
+## [0.3.1] - 2026-09-14
+
+Previously tested on the hub; included in this public update.
+
+### Fixed
+
+- Normalize position reports within +/-1% of the requested target and retain that normalization across refreshes.
+- Clear remembered normalization when a reported manual move exceeds the tolerance.
+- Reduce activity-sync throttle to 30 seconds and consider the age of the last real position read.
+
 ## [0.3.0] - 2026-09-03
 
 Initial public release.
