@@ -108,11 +108,18 @@ URL** with:
 - **Periodic position polling** — optional; Off by default to reduce battery use.
 - **Info/debug logging** — debug logging automatically switches off after 60 minutes.
 
+## Position-only refresh and confirmation events (v0.3.3)
+
+**Refresh Position** sends only a position read (`0x000D/0x0055`), without polling battery or other diagnostics. Each valid reply updates the existing `position` and `level` attributes, then emits a **`positionReport`** event with the normalized percentage, including when the percentage has not changed. This event is explicitly marked as a state change so automations can react to each successful reply.
+
+`positionReport` confirms that a position reply was received; it does not, by itself, mean the motor moved.
+
 ## Advanced commands
 
 - **Set Motor Speed** — Low, Medium or High.
 - **Set Reverse Direction** — Normal or Reversed.
 - **Refresh Advanced** — reads battery, direction, calibration, speed and charging state.
+- **Refresh Position** — reads position only and emits a `positionReport` event on every valid reply.
 
 ## Tested device
 

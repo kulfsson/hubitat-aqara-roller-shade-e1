@@ -4,6 +4,19 @@ All notable public changes to this project will be documented here.
 
 The project uses semantic versioning for public releases.
 
+## [0.3.3] - 2026-12-07
+
+### Added
+
+- Exposed **Refresh Position** as a custom Hubitat command, reading only the E1 position (`000D/0055`) without requesting battery status.
+- Added a `positionReport` event after the existing `position` and `level` updates on **every valid E1 position response**, even when the normalized percentage is unchanged (`isStateChange: true`).
+
+### Validated
+
+- Two consecutive position-only refreshes at unchanged 30% produced two `positionReport` events.
+- At 60%, observed `position` then `level` then `positionReport`, followed by `running` and `windowShade` events.
+- Existing WindowShade and SwitchLevel behavior preserved.
+
 ## [0.3.2] - 2026-11-01
 
 ### Added

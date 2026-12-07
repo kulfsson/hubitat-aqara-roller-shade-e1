@@ -2,7 +2,7 @@
  * Aqara Roller Shade Driver E1 for Hubitat
  *
  * Model: lumi.curtain.acn002 (ZNJLBL01LM)
- * Version: 0.3.2
+ * Version: 0.3.3
  *
  * Copyright 2026 kulfsson (https://github.com/kulfsson/hubitat-aqara-roller-shade-e1)
  *
@@ -25,6 +25,11 @@
  * GNU General Public License for more details.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * v0.3.3 (2026-12-07):
+ *   - Expose position-only refreshPosition() as a custom command.
+ *   - Emit a positionReport event after position/level are updated for every
+ *     valid E1 position reply, even if the percentage is unchanged.
  *
  * v0.3.2 (2026-11-01):
  *   - Add SwitchLevel for dimmer-app selection, including Dimmer Button Controller 3.
@@ -81,11 +86,13 @@ metadata {
         attribute "reverseDirection", "string"
         attribute "running", "enum", ["true", "false"]
         attribute "lastCheckin", "string"
+        attribute "positionReport", "number"
 
         command "stop"
         command "setMotorSpeed", [[name: "Speed*", type: "ENUM", constraints: ["low", "medium", "high"]]]
         command "setReverseDirection", [[name: "Direction*", type: "ENUM", constraints: ["normal", "reversed"]]]
         command "refreshAdvanced"
+        command "refreshPosition"
 
         fingerprint(
             profileId: "0104",
@@ -901,6 +908,11 @@ void positionEvent(Integer position) {
 
     sendEvent(name: "position", value: reportedPosition, unit: "%")
     sendEvent(name: "level", value: reportedPosition, unit: "%")
+
+    // A separate confirmation event for every valid E1 position reply,
+    // including when its normalized percentage has not changed.
+    // Emit only after the normal position and level attributes are updated.
+    sendEvent(name: "positionReport", value: reportedPosition, unit: "%", isStateChange: true)
 
     /*
      * Preserve a useful moving state while a Hubitat command is in progress.
