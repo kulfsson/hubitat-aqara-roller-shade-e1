@@ -2,10 +2,10 @@
   "packageName": "Aqara Roller Shade Driver E1",
   "minimumHEVersion": "2.2.9",
   "author": "kulfsson",
-  "version": "0.3.3",
-  "dateReleased": "2026-12-07",
+  "version": "0.3.4",
+  "dateReleased": "2026-12-19",
   "licenseFile": "https://raw.githubusercontent.com/kulfsson/hubitat-aqara-roller-shade-e1/main/LICENSE",
-  "releaseNotes": "Adds position-only Refresh Position command and a forced positionReport event for every valid position reply, including unchanged values. Retains WindowShade and SwitchLevel behavior.",
+  "releaseNotes": "Adds verified direction-aware 30% stepUp/stepDown commands, separate confirmed position tracking, and a bounded movement watchdog to clear stale running state. Tested with Hue RWL021 and physical curtain buttons. Ordinary WindowShade, SwitchLevel and positionReport behavior retained. See README/CHANGELOG.",
   "drivers": [
     {
       "id": "695a60b4-47b8-4ecc-9625-2b9e5fc20164",

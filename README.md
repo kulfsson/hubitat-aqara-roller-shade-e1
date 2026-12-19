@@ -23,6 +23,8 @@ on real hardware.
 | Open / Close | ✅ |
 | Stop | ✅ |
 | Set Position 0–100% | ✅ |
+| Direction-aware 30% Step Up / Step Down | ✅ |
+| Confirmed motor position tracking and movement timeout | ✅ |
 | Position readback | ✅ |
 | Dimmer apps: SwitchLevel / setLevel | ✅ |
 | Physical-button position synchronization | ✅ |
@@ -55,6 +57,21 @@ saturation blank. Leave "until released" and duplicate-command options disabled.
 Tested with an original Philips Hue RWL021 through Dimmer Button Controller 3:
 20% and 30% presets, closing, and matching Level/Position after physical movement
 and Refresh. This test did not verify automatic synchronization after manual movement.
+
+## Hue remote directional stepping (v0.3.4)
+
+For an original Philips Hue RWL021 remote paired directly to Hubitat, configure your button rules to call these custom commands on the E1 device:
+
+- **Button 2 (Up):** `stepUp()`
+- **Button 3 (Down):** `stepDown()`
+
+The steps use **0 → 30 → 60 → 90 → 100%** (reversing for Down). Each action requests two consistent motor-position reads before issuing a target. If the E1 doesn't reply consistently or the requested direction is unsafe, the step is skipped rather than guessing. Check `stepStatus` when diagnosing skips. The E1 may naturally report 59% or 61% for a requested 60%; these are treated as the 60% stepping boundary.
+
+Unlike the earlier button-rule approach, do **not** use a separate `Refresh Position` → `positionReport` → `setPosition` chain to calculate directional steps. The driver owns direction validation. Existing absolute-position automations can continue using `setPosition()`, Open, Close, `setLevel()`, or `on()`/`off()`.
+
+The `confirmedPosition` and `confirmedPositionAt` attributes reflect validated raw motor replies, separate from any commanded target and from normalized display `position`. The move watchdog requests a final position read after 25 seconds and clears the moving state within another 3 seconds if no completion report arrives.
+
+**Limit:** Zigbee read replies are not individually correlated to their requests in this driver. Two consistent replies are a best-effort guard, not proof the motor has settled.
 
 ## Physical-button synchronization
 
@@ -120,6 +137,7 @@ URL** with:
 - **Set Reverse Direction** — Normal or Reversed.
 - **Refresh Advanced** — reads battery, direction, calibration, speed and charging state.
 - **Refresh Position** — reads position only and emits a `positionReport` event on every valid reply.
+- **Step Up / Step Down** — validated direction-aware 30% stepping for button rules.
 
 ## Tested device
 

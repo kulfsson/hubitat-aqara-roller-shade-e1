@@ -2,7 +2,7 @@
  * Aqara Roller Shade Driver E1 for Hubitat
  *
  * Model: lumi.curtain.acn002 (ZNJLBL01LM)
- * Version: 0.3.3
+ * Version: 0.3.4
  *
  * Copyright 2026 kulfsson (https://github.com/kulfsson/hubitat-aqara-roller-shade-e1)
  *
@@ -25,6 +25,17 @@
  * GNU General Public License for more details.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * v0.3.4 (2026-12-19):
+ *   - Maintain a separate raw, reported position and timestamp; never
+ *     confuse them with a requested or normalized position.
+ *   - Add stepUp()/stepDown() on a 0,30,60,90,100 grid, verified against
+ *     TWO consistent fresh E1 position reads before sending any movement.
+ *   - Cancel/skips an unsafe directional step if replies conflict, time out,
+ *     or if the next reported position contradicts the chosen direction.
+ *   - Bound commanded movement state with a 25-second watchdog, fresh read,
+ *     and forced running=false after a further 3 seconds.
+ *   - Stop treating a single changed position as evidence of motor motion.
  *
  * v0.3.3 (2026-12-07):
  *   - Expose position-only refreshPosition() as a custom command.
@@ -87,12 +98,17 @@ metadata {
         attribute "running", "enum", ["true", "false"]
         attribute "lastCheckin", "string"
         attribute "positionReport", "number"
+        attribute "confirmedPosition", "number"
+        attribute "confirmedPositionAt", "string"
+        attribute "stepStatus", "string"
 
         command "stop"
         command "setMotorSpeed", [[name: "Speed*", type: "ENUM", constraints: ["low", "medium", "high"]]]
         command "setReverseDirection", [[name: "Direction*", type: "ENUM", constraints: ["normal", "reversed"]]]
         command "refreshAdvanced"
         command "refreshPosition"
+        command "stepUp"
+        command "stepDown"
 
         fingerprint(
             profileId: "0104",
@@ -174,6 +190,8 @@ void updated() {
         runIn(3600, "logsOff")
     }
 
+    // Existing v0.3.3 movement state has no timeout; do not trust it.
+    recoverLegacyMovementState()
     schedulePeriodicPositionPolling()
     refresh()
 }
@@ -181,6 +199,7 @@ void updated() {
 void initialize() {
     infoLog("initialize()")
     restoreCorrectModel()
+    recoverLegacyMovementState()
     schedulePeriodicPositionPolling()
     refresh()
 }
@@ -227,13 +246,12 @@ void stop() {
     debugLog("stop()")
     sendRollerControl(2) // Stop
 
-    state.targetPosition = null
-    state.commandDirection = null
-    state.lastCommandedTarget = null
+    cancelDirectionalStep("stop requested")
     state.pendingTargetPosition = null
     state.awaitingPreCommandSync = false
     unschedule("preCommandSyncFallback")
-    sendEvent(name: "running", value: "false")
+    clearMovementTracking(false)
+    cancelMovementRefreshes()
 
     runIn(1, "refreshPosition")
     runIn(2, "settleShadeState")
@@ -267,12 +285,192 @@ void setLevel(level, duration = null) {
     setPosition(level)
 }
 
+/*
+ * Hue button rules should invoke stepUp() for button 2 and stepDown() for
+ * button 3. Do not use the old refresh->positionReport->setPosition chain for
+ * directional steps: it cannot prove which read produced the reply.
+ *
+ * The driver deliberately re-reads the E1 twice. A single Zigbee reply is
+ * only evidence of an attribute response, not proof of a settled motor.
+ * Because Hubitat does not pair these replies with individual read requests
+ * in this driver, even two equal replies are best-effort, not a guarantee.
+ */
+void stepUp() {
+    requestDirectionalStep("up")
+}
+
+void stepDown() {
+    requestDirectionalStep("down")
+}
+
+private void requestDirectionalStep(String direction) {
+    if (!(direction in ["up", "down"])) {
+        return
+    }
+
+    // A still-pending ordinary absolute command takes priority.
+    if (state.awaitingPreCommandSync == true) {
+        skipDirectionalStep("absolute command pending")
+        return
+    }
+
+    Long deadline = safeLong(state.movementDeadlineAt)
+    Integer activeTarget = safeInteger(state.targetPosition)
+    if (activeTarget != null && deadline != null && now() < deadline) {
+        skipDirectionalStep("commanded movement is still active")
+        return
+    }
+    if (activeTarget != null && deadline != null && now() >= deadline) {
+        movementWatchdog()
+        skipDirectionalStep("previous movement is timing out; retry after it settles")
+        return
+    }
+    if (activeTarget != null && deadline == null) {
+        // Old driver state must not make a button press issue Stop.
+        clearMovementTracking(false)
+    }
+
+    // A step performs its own reads; don't mix in obsolete movement reads.
+    cancelMovementRefreshes()
+    cancelDirectionalStep(null)
+    state.stepDirection = direction
+    state.stepPhase = "first"
+    state.stepFirstPosition = null
+    sendEvent(name: "stepStatus", value: "checking ${direction}")
+    debugLog("Directional step ${direction}: requesting first motor position")
+    refreshPosition()
+    runIn(3, "stepVerificationTimeout", [overwrite: true])
+}
+
+private void handleDirectionalStepReply(Integer position, String zclCommand) {
+    // Only an actual Read Attributes Response participates in step checks.
+    if (zclCommand != "01") {
+        return
+    }
+
+    String direction = state.stepDirection?.toString()
+    if (!(direction in ["up", "down"])) {
+        return
+    }
+
+    if (state.stepPhase == "first") {
+        state.stepFirstPosition = position
+        state.stepPhase = "waitingSecond"
+        unschedule("stepVerificationTimeout")
+        debugLog("Directional step ${direction}: first E1 read=${position}%; verifying")
+        runInMillis(600, "stepVerificationRead", [overwrite: true])
+        return
+    }
+
+    if (state.stepPhase != "second") {
+        return
+    }
+
+    Integer first = safeInteger(state.stepFirstPosition)
+    if (first == null || Math.abs(position - first) > 1) {
+        skipDirectionalStep("conflicting motor reads: ${first}% then ${position}%")
+        return
+    }
+
+    // Evaluate against the LATEST motor read, not the initial report, old
+    // Hubitat position, requested target or a normalized display value.
+    Integer target = nextDirectionalStep(position, direction)
+    if (target == null) {
+        skipDirectionalStep("already at ${direction == 'up' ? 'upper' : 'lower'} limit")
+        return
+    }
+    if ((direction == "up" && target <= position) ||
+        (direction == "down" && target >= position)) {
+        skipDirectionalStep("unsafe ${direction} target ${target}% from ${position}%")
+        return
+    }
+
+    cancelDirectionalStep(null)
+    // The second reading is the basis for the actual command. No other
+    // driver callback can interleave here (singleThreaded driver).
+    debugLog("Directional step ${direction}: verified ${first}%/${position}% -> ${target}%")
+    executePositionCommand(target, direction)
+    sendEvent(name: "stepStatus", value: "sent ${direction}: ${position}% -> ${target}%")
+}
+
+void stepVerificationRead() {
+    if (state.stepPhase != "waitingSecond" ||
+        !(state.stepDirection in ["up", "down"])) {
+        return
+    }
+    state.stepPhase = "second"
+    debugLog("Directional step ${state.stepDirection}: second independent motor read")
+    refreshPosition()
+    runIn(3, "stepVerificationTimeout", [overwrite: true])
+}
+
+void stepVerificationTimeout() {
+    if (state.stepDirection in ["up", "down"]) {
+        skipDirectionalStep("motor did not reply to ${state.stepPhase} position read")
+    }
+}
+
+private Integer nextDirectionalStep(Integer rawPosition, String direction) {
+    List<Integer> stops = [0, 30, 60, 90, 100]
+    Integer basis = rawPosition
+
+    // The E1 may settle at 59/61 when 60 was commanded. Snap this small
+    // motor rounding before calculating the NEXT step so Down from 61 -> 30
+    // and Up from 61 -> 90, not 60/90.
+    for (Integer stopValue : stops) {
+        if (Math.abs(basis - stopValue) <= 1) {
+            basis = stopValue
+            break
+        }
+    }
+
+    if (direction == "up") {
+        return stops.find { Integer s -> s > basis }
+    }
+    List<Integer> descending = stops.reverse()
+    return descending.find { Integer s -> s < basis }
+}
+
+private void skipDirectionalStep(String reason) {
+    debugLog("Directional step skipped: ${reason}")
+    cancelDirectionalStep(null)
+    sendEvent(name: "stepStatus", value: "skipped: ${reason}")
+}
+
+private void cancelDirectionalStep(String reason) {
+    if (reason && state.stepDirection in ["up", "down"]) {
+        debugLog("Directional step cancelled: ${reason}")
+    }
+    state.stepDirection = null
+    state.stepPhase = null
+    state.stepFirstPosition = null
+    unschedule("stepVerificationRead")
+    unschedule("stepVerificationTimeout")
+}
+
+private void checkDirectionalStepSafety(Integer realMotorPosition) {
+    String direction = state.activeStepDirection?.toString()
+    Integer target = safeInteger(state.targetPosition)
+    if (target == null || !(direction in ["up", "down"])) {
+        return
+    }
+    boolean unsafe =
+        (direction == "up" && realMotorPosition > target + 1) ||
+        (direction == "down" && realMotorPosition < target - 1)
+    if (unsafe) {
+        log.warn "${device.displayName}: Unsafe ${direction} step to ${target}% contradicted by E1 ${realMotorPosition}%; stopping"
+        stop()
+        sendEvent(name: "stepStatus", value: "stopped: ${realMotorPosition}% contradicts ${direction} target ${target}%")
+    }
+}
+
 void setPosition(position) {
     if (position == null) {
         return
     }
 
     Integer target = clamp(position as Integer, 0, 100)
+    cancelDirectionalStep("superseded by absolute setPosition(${target})")
     debugLog("setPosition(${target})")
 
     /*
@@ -334,7 +532,7 @@ private void executePendingPosition() {
     executePositionCommand(target)
 }
 
-private void executePositionCommand(Integer requestedTarget) {
+private void executePositionCommand(Integer requestedTarget, String directionalIntent = null) {
     Integer target = clamp(requestedTarget, 0, 100)
     Integer current = safeInteger(device.currentValue("position"))
     Integer previousTarget = safeInteger(state.targetPosition)
@@ -342,6 +540,7 @@ private void executePositionCommand(Integer requestedTarget) {
 
     state.targetPosition = target
     state.lastCommandedTarget = target
+    state.activeStepDirection = directionalIntent
 
     /*
      * Never suppress a target command just because Hubitat's cached position
@@ -396,6 +595,7 @@ private void executePositionCommand(Integer requestedTarget) {
     )
 
     scheduleMovementRefreshes()
+    startMovementWatchdog()
 }
 
 
@@ -412,15 +612,106 @@ private void sendRollerControl(Integer commandValue) {
     )
 }
 
+/*
+ * Never retain running=true indefinitely. A commanded move has 25 seconds
+ * to report completion; then obtain a fresh position and finally clear the
+ * movement flag even if the E1 does not answer.
+ */
+private void startMovementWatchdog() {
+    unschedule("movementWatchdog")
+    unschedule("movementWatchdogFinalize")
+    state.movementStartedAt = now()
+    state.movementDeadlineAt = now() + 25000L
+    state.watchdogStartedAt = null
+    runIn(25, "movementWatchdog", [overwrite: true])
+}
+
+void movementWatchdog() {
+    Integer target = safeInteger(state.targetPosition)
+    Long deadline = safeLong(state.movementDeadlineAt)
+    if (target == null || deadline == null) {
+        return
+    }
+    if (now() < deadline) {
+        Integer seconds = Math.max(1, Math.ceil((deadline - now()) / 1000.0) as Integer)
+        runIn(seconds, "movementWatchdog", [overwrite: true])
+        return
+    }
+    Long thisMoveStarted = safeLong(state.movementStartedAt)
+    if (thisMoveStarted != null &&
+        safeLong(state.watchdogStartedAt) == thisMoveStarted) {
+        // The final timeout is already scheduled; repeated button presses
+        // must never postpone the bounded reset.
+        return
+    }
+    state.watchdogStartedAt = thisMoveStarted
+    log.warn "${device.displayName}: Movement to ${target}% timed out; checking position then clearing running"
+    refreshPosition()
+    runIn(3, "movementWatchdogFinalize", [overwrite: true])
+}
+
+void movementWatchdogFinalize() {
+    Long startedAt = safeLong(state.movementStartedAt)
+    Long checkedStart = safeLong(state.watchdogStartedAt)
+    if (startedAt == null || checkedStart == null || startedAt != checkedStart ||
+        safeInteger(state.targetPosition) == null) {
+        return
+    }
+    Integer lastMotorPosition = safeInteger(state.lastConfirmedPosition)
+    Long lastMotorAt = safeLong(state.lastConfirmedAtMs)
+    boolean recentlyRead = lastMotorAt != null && now() - lastMotorAt < 5000L
+
+    log.warn "${device.displayName}: Movement deadline reached; clearing stale running state"
+    clearMovementTracking(false)
+    cancelMovementRefreshes()
+    if (recentlyRead && lastMotorPosition != null) {
+        setSettledShadeState(lastMotorPosition)
+    } else {
+        sendEvent(name: "windowShade", value: "unknown")
+    }
+}
+
+private void clearMovementTracking(boolean preserveLastCommandedTarget) {
+    state.targetPosition = null
+    state.commandDirection = null
+    state.activeStepDirection = null
+    state.movementStartedAt = null
+    state.movementDeadlineAt = null
+    state.watchdogStartedAt = null
+    if (!preserveLastCommandedTarget) {
+        state.lastCommandedTarget = null
+    }
+    unschedule("movementWatchdog")
+    unschedule("movementWatchdogFinalize")
+    sendEvent(name: "running", value: "false")
+}
+
+private void recoverLegacyMovementState() {
+    if (safeInteger(state.targetPosition) != null &&
+        safeLong(state.movementDeadlineAt) == null) {
+        debugLog("Resetting legacy movement target without watchdog")
+        clearMovementTracking(false)
+    } else if (safeInteger(state.targetPosition) == null &&
+               device.currentValue("running")?.toString() == "true") {
+        // v0.3.3 could leave this state true after a manual position update.
+        sendEvent(name: "running", value: "false")
+    }
+    cancelDirectionalStep(null)
+}
+
+private void cancelMovementRefreshes() {
+    unschedule("movementRefresh1")
+    unschedule("movementRefresh3")
+    unschedule("movementRefresh6")
+    unschedule("movementRefresh10")
+}
+
 private void scheduleMovementRefreshes() {
     /*
      * A new movement command supersedes any reconciliation reads that were
      * scheduled for an earlier command.
      */
-    unschedule("movementRefresh1")
-    unschedule("movementRefresh3")
-    unschedule("movementRefresh6")
-    unschedule("movementRefresh10")
+    cancelMovementRefreshes()
 
     /*
      * These reads are only scheduled after a movement command.
@@ -528,8 +819,12 @@ void periodicPositionPoll() {
         return
     }
 
-    debugLog("Periodic position poll")
-    refreshPosition()
+    if (state.stepDirection in ["up", "down"]) {
+        debugLog("Periodic position poll skipped during directional verification")
+    } else {
+        debugLog("Periodic position poll")
+        refreshPosition()
+    }
 
     runIn(minutes * 60, "periodicPositionPoll", [overwrite: true])
 }
@@ -631,7 +926,8 @@ def parse(String description) {
         String zdoCluster = parts.size() > 2 ? parts[2] : "unknown"
         debugLog("ZDO activity cluster ${zdoCluster}")
 
-        if (syncPositionOnHeartbeat != false) {
+        if (syncPositionOnHeartbeat != false &&
+            !(state.stepDirection in ["up", "down"])) {
             Long nowMs = now()
             Long lastSync = state.lastHeartbeatPositionSync instanceof Number ?
                 (state.lastHeartbeatPositionSync as Long) : 0L
@@ -709,11 +1005,18 @@ def parse(String description) {
     if (cluster == "000D" && attr == "0055" && msg.value != null) {
         Float aqaraPosition = decodeFloat(msg.value.toString())
 
-        if (aqaraPosition != null) {
-            Integer hubitatPosition = aqaraToHubitatPosition(aqaraPosition)
+        if (aqaraPosition != null && !Float.isNaN(aqaraPosition) &&
+            !Float.isInfinite(aqaraPosition) &&
+            aqaraPosition >= 0.0f && aqaraPosition <= 100.0f) {
 
-            debugLog("Position report Aqara=${aqaraPosition} -> Hubitat=${hubitatPosition}% (invertPosition=${invertPosition == true})")
+            Integer hubitatPosition = aqaraToHubitatPosition(aqaraPosition)
+            debugLog("Motor position raw=${aqaraPosition}, Hubitat=${hubitatPosition}% (invertPosition=${invertPosition == true})")
+
+            // If a post-command reply proves that a directional step would
+            // move the wrong way, stop it rather than continue a bad target.
+            checkDirectionalStepSafety(hubitatPosition)
             positionEvent(hubitatPosition)
+            handleDirectionalStepReply(hubitatPosition, command)
 
             /*
              * This position may be the answer to the pre-command synchronization
@@ -727,7 +1030,7 @@ def parse(String description) {
                 executePendingPosition()
             }
         } else {
-            log.warn "${device.displayName}: Could not decode position value ${msg.value}"
+            log.warn "${device.displayName}: Rejecting invalid motor position ${msg.value} (decoded=${aqaraPosition})"
         }
         return
     }
@@ -857,9 +1160,20 @@ private void parseE1ManufacturerAttribute(String attr, Map msg) {
 /* -------------------------------------------------------------------------- */
 
 void positionEvent(Integer position) {
-    Integer rawPosition = clamp(position, 0, 100)
+    Integer rawPosition = position // parser already rejected invalid motor values
 
-    Integer previous = safeInteger(device.currentValue("position"))
+    // This is the E1's ACTUAL decoded reply, not target/assumed/normalized
+    // position. A valid reply may still be stale or in flight; directional
+    // steps therefore require two consistent reads before movement.
+    Long receivedAt = now()
+    state.lastConfirmedPosition = rawPosition
+    state.lastConfirmedAtMs = receivedAt
+    sendEvent(name: "confirmedPosition", value: rawPosition, unit: "%")
+    sendEvent(
+        name: "confirmedPositionAt",
+        value: new Date(receivedAt).format("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", TimeZone.getTimeZone("UTC"))
+    )
+
     Integer target = safeInteger(state.targetPosition)
     Integer lastCommandedTarget = safeInteger(state.lastCommandedTarget)
 
@@ -919,22 +1233,15 @@ void positionEvent(Integer position) {
      */
     if (target != null) {
         if (Math.abs(rawPosition - target) <= 1) {
-            state.targetPosition = null
-            state.commandDirection = null
-            sendEvent(name: "running", value: "false")
+            clearMovementTracking(true)
             setSettledShadeState(reportedPosition)
         } else if (state.commandDirection in ["opening", "closing"]) {
             sendEvent(name: "running", value: "true")
             sendEvent(name: "windowShade", value: state.commandDirection)
         }
-    } else if (previous != null && reportedPosition != previous) {
-        /*
-         * Local button press: infer direction from a genuine position change.
-         */
-        String movement = reportedPosition > previous ? "opening" : "closing"
-        sendEvent(name: "running", value: "true")
-        sendEvent(name: "windowShade", value: movement)
     } else {
+        // A changed position alone does not prove the motor is STILL moving.
+        // Local physical-button changes may only be seen long after stopping.
         setSettledShadeState(reportedPosition)
     }
 
@@ -957,19 +1264,21 @@ void settleShadeState() {
 
     Integer target = safeInteger(state.targetPosition)
 
-    if (target != null && Math.abs(position - target) > 1) {
-        /*
-         * A movement command is still active; keep the optimistic state.
-         */
-        if (state.commandDirection in ["opening", "closing"]) {
-            sendEvent(name: "windowShade", value: state.commandDirection)
+    if (target != null) {
+        if (Math.abs(position - target) <= 1) {
+            clearMovementTracking(true)
+        } else {
+            Long deadline = safeLong(state.movementDeadlineAt)
+            if (deadline != null && now() < deadline) {
+                // Only keep moving before the bounded watchdog deadline.
+                if (state.commandDirection in ["opening", "closing"]) {
+                    sendEvent(name: "windowShade", value: state.commandDirection)
+                }
+                return
+            }
+            movementWatchdog()
             return
         }
-    }
-
-    if (target != null && Math.abs(position - target) <= 1) {
-        state.targetPosition = null
-        state.commandDirection = null
     }
 
     setSettledShadeState(position)
@@ -1219,6 +1528,17 @@ private Integer safeInteger(Object value) {
 
     try {
         return value as Integer
+    } catch (Exception ignored) {
+        return null
+    }
+}
+
+private Long safeLong(Object value) {
+    if (value == null) {
+        return null
+    }
+    try {
+        return value as Long
     } catch (Exception ignored) {
         return null
     }

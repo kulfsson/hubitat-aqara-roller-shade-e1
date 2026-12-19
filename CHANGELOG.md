@@ -4,6 +4,27 @@ All notable public changes to this project will be documented here.
 
 The project uses semantic versioning for public releases.
 
+## [0.3.4] - 2026-12-19
+
+### Added
+
+- Direction-aware `stepUp()` and `stepDown()` commands for Hue remote button rules, using a 0/30/60/90/100% position grid.
+- Two motor-position reads with consistency checks before sending a directional step. Steps skip when readings conflict, time out, or a safe direction cannot be established.
+- Separate `confirmedPosition` and `confirmedPositionAt` attributes from raw, validated E1 position replies; these are not assumed target positions.
+- `stepStatus` diagnostics showing step verification, skips and successful commands.
+
+### Fixed
+
+- Bound stale `running=true` movement state with a 25-second watchdog, a fresh read, and a 3-second final timeout.
+- Stop inferring ongoing motor movement from a single position change.
+- Avoid a wrong-direction step from an earlier cached position; check the directional target against verified motor readings and stop when later readings contradict a directional move.
+
+### Compatibility and testing
+
+- Keep ordinary `setPosition()`, Open/Close, SwitchLevel, `Refresh Position`, `positionReport`, and `Refresh Advanced` behavior.
+- User-tested on `lumi.curtain.acn002` (Hubitat device 97) with Hue button 2 Up/button 3 Down, idle `running=false`, and physical-button movement followed by a Hue step.
+- Zigbee replies are not individually correlated to read requests; two consistent replies reduce but cannot eliminate stale-read risk. Unusual delayed replies and rapid presses have not been exhaustively tested.
+
 ## [0.3.3] - 2026-12-07
 
 ### Added
